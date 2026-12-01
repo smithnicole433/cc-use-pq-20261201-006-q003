@@ -18,7 +18,7 @@ from .storage import Store
 def parser() -> argparse.ArgumentParser:
     command = argparse.ArgumentParser(description="共用阅读终端身份服务")
     command.add_argument("--db", required=True, type=Path, help="本地 SQLite 数据库")
-    command.add_argument("--key", required=True, type=Path, help="与数据库一同保管的服务密钥")
+    command.add_argument("--key", required=False, type=Path, help="与数据库一同保管的服务密钥")
     modes = command.add_subparsers(dest="command", required=True)
     setup = modes.add_parser("init", help="初始化数据库和首位管理员")
     setup.add_argument("--owner", required=True, help="管理员用户名")
@@ -32,6 +32,9 @@ def parser() -> argparse.ArgumentParser:
     recover = modes.add_parser("restore", help="从经过校验的备份恢复到新库")
     recover.add_argument("--output", required=True, type=Path)
     recover.add_argument("--password-stdin", action="store_true")
+    write_key = modes.add_parser("key", help="把轮换预备返回的新服务密钥写入受限文件")
+    write_key.add_argument("--output", required=True, type=Path)
+    write_key.add_argument("--hex-stdin", action="store_true", help="从标准输入读取十六进制密钥")
     return command
 
 
@@ -75,10 +78,28 @@ def serve(args: argparse.Namespace) -> None:
         server.serve_forever()
 
 
+def write_key_file(args: argparse.Namespace) -> None:
+    if args.output.exists() or args.output.is_symlink():
+        raise FileExistsError("目标密钥文件已经存在")
+    raw = sys.stdin.readline(128).strip()
+    try:
+        material = bytes.fromhex(raw)
+    except ValueError:
+        raise ValueError("需要十六进制编码的 32 字节服务密钥") from None
+    if len(material) != 32:
+        raise ValueError("服务密钥必须正好为 32 字节")
+    fd = os.open(args.output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "wb") as target:
+        target.write(material)
+        target.flush()
+        os.fsync(target.fileno())
+    print(json.dumps({"key_file": str(args.output)}, ensure_ascii=False))
+
+
 def main() -> int:
     os.umask(0o077)
     args = parser().parse_args()
-    if args.key.resolve() == args.db.resolve():
+    if args.command != "key" and args.key.resolve() == args.db.resolve():
         print("数据库和密钥需要使用不同的文件", file=sys.stderr)
         return 1
     try:
@@ -86,6 +107,8 @@ def main() -> int:
             init(args)
         elif args.command == "serve":
             serve(args)
+        elif args.command == "key":
+            write_key_file(args)
         else:
             key = Secrets.read(args.key)
             if args.command == "backup":

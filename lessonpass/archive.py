@@ -76,11 +76,25 @@ def inspect(source: Path, secrets: Secrets) -> dict:
         Store(source, secrets)._check_key(db)
         config = dict(db.execute("SELECT setting, value FROM service_settings"))
         row = db.execute("SELECT max(sequence) FROM audit").fetchone()
+        rotation = None
+        tables = {name[0] for name in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        if "key_rotation" in tables:
+            row = db.execute(
+                "SELECT state, generation, prepared_at, activated_at, deadline FROM key_rotation "
+                "ORDER BY prepared_at DESC, rotation_id DESC LIMIT 1"
+            ).fetchone()
+            if row is not None:
+                rotation = {
+                    "state": row[0], "generation": row[1], "prepared_at": row[2],
+                    "activated_at": row[3], "deadline": row[4],
+                }
+        audit_row = db.execute("SELECT max(sequence) FROM audit").fetchone()
         return {
             "schema_version": SCHEMA_VERSION,
             "records": counts,
             "clock_floor": int(config.get("clock_floor", 0)),
-            "last_audit_sequence": row[0],
+            "last_audit_sequence": audit_row[0],
+            "rotation": rotation,
         }
 
 
@@ -96,11 +110,18 @@ def open_archive(path: Path) -> sqlite3.Connection:
 
 
 def quarantine(store: Store, owner_password: str) -> dict:
+    presented = store.secrets
     with store.transaction() as tx:
-        owner = tx.one("SELECT username, password FROM staff WHERE owner=1 AND enabled=1")
+        owner = tx.one("SELECT username, password, key_epoch FROM staff WHERE owner=1 AND enabled=1")
         if owner is None:
             raise RuntimeError("存档缺少可恢复的首位管理员")
-        if tx.secrets.match("staff-password", owner["password"], owner_password):
+        try:
+            same_owner = tx.secrets.match(
+                "staff-password", owner["password"], owner_password, owner["key_epoch"]
+            )
+        except KeyError:
+            same_owner = False
+        if same_owner:
             raise conflict("password_must_change", "恢复时请为管理员设置新口令")
         reason = "archive_restored"
         staff = tx.rows("SELECT username FROM staff ORDER BY username")
@@ -111,15 +132,24 @@ def quarantine(store: Store, owner_password: str) -> dict:
             sessions.close_seats(tx, reason, site=site["code"])
             sessions.close_challenges(tx, site=site["code"])
             desk.cancel_scope(tx, reason, actor="system", site=site["code"])
-        tx.execute("UPDATE staff SET enabled=owner, reset_required=1-owner, epoch=epoch+1")
+        tx.execute(
+            "UPDATE staff SET enabled=owner, reset_required=1-owner, epoch=epoch+1, key_epoch=1"
+        )
         tx.execute(
             "UPDATE staff SET password=? WHERE owner=1",
-            (tx.secrets.protect("staff-password", owner_password),),
+            (presented.protect("staff-password", owner_password),),
         )
         tx.execute("UPDATE member SET held=1, epoch=epoch+1 WHERE epoch>0")
         tx.execute("UPDATE terminal SET enabled=0, revision=revision+1 WHERE enabled=1")
         tx.execute("UPDATE site SET enabled=0 WHERE enabled=1")
-        throttle.clear(tx, throttle.STAFF_ACCOUNT, tx.secrets.index("staff-account", owner["username"]))
+        tx.execute("DELETE FROM key_rotation")
+        tx.execute("DELETE FROM service_settings WHERE setting='key_check_next'")
+        presented_proof = presented.index("database", "lessonpass-v1")
+        tx.execute(
+            "UPDATE service_settings SET value=? WHERE setting='key_check'",
+            (presented_proof,),
+        )
+        throttle.clear(tx, throttle.STAFF_ACCOUNT, presented.index("staff-account", owner["username"]))
         throttle.clear(tx, throttle.STAFF_TOTAL, "all")
         sequence = audit.record(
             tx, reason, actor="system", subject=owner["username"],

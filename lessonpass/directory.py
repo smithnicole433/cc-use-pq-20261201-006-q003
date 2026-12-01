@@ -32,8 +32,8 @@ def add_staff(
         raise conflict("staff_exists", "该工作人员账号已经存在")
     secret = tx.secrets.protect("staff-password", password)
     tx.execute(
-        "INSERT INTO staff(username, display_name, password, owner) VALUES (?, ?, ?, ?)",
-        (username, name, secret, int(owner)),
+        "INSERT INTO staff(username, display_name, password, owner, key_epoch) VALUES (?, ?, ?, ?, ?)",
+        (username, name, secret, int(owner), tx.secrets.generation),
     )
     audit.record(tx, "staff_created", actor=actor, subject=username, detail={"owner": owner})
     return staff_view(get_staff(tx, username))
@@ -51,11 +51,17 @@ def change_password(
 ) -> dict:
     actor.require_owner()
     previous = get_staff(tx, username)
-    if tx.secrets.match("staff-password", previous["password"], password):
+    try:
+        same_password = tx.secrets.match(
+            "staff-password", previous["password"], password, previous["key_epoch"]
+        )
+    except KeyError:
+        same_password = False
+    if same_password:
         raise conflict("password_must_change", "请设置与此前不同的口令")
     tx.execute(
-        "UPDATE staff SET password=?, reset_required=0, epoch=epoch+1 WHERE username=?",
-        (tx.secrets.protect("staff-password", password), username),
+        "UPDATE staff SET password=?, reset_required=0, epoch=epoch+1, key_epoch=? WHERE username=?",
+        (tx.secrets.protect("staff-password", password), tx.secrets.generation, username),
     )
     sessions.close_staff(tx, username, "password_changed")
     desk.cancel_scope(tx, "staff_password_changed", actor=actor.username, staff_at_site=username)
@@ -281,8 +287,8 @@ def provision_terminal(tx: Transaction, actor: StaffActor, *, site: str, label: 
     terminal_id = crypto.random_id()
     bearer = crypto.bearer()
     tx.execute(
-        "INSERT INTO terminal(terminal_id, site, label, digest) VALUES (?, ?, ?, ?)",
-        (terminal_id, site, label, tx.secrets.index("terminal", bearer)),
+        "INSERT INTO terminal(terminal_id, site, label, digest, key_epoch) VALUES (?, ?, ?, ?, ?)",
+        (terminal_id, site, label, tx.secrets.index("terminal", bearer), tx.secrets.generation),
     )
     audit.record(tx, "terminal_provisioned", actor=actor.username, subject=terminal_id, site=site)
     return {**public_terminal(get_terminal(tx, terminal_id)), "terminal_secret": bearer}
@@ -314,8 +320,8 @@ def rotate_terminal(tx: Transaction, actor: StaffActor, *, terminal_id: str) -> 
         raise conflict("terminal_unavailable", "只能更新可用终端的设备凭据")
     bearer = crypto.bearer()
     tx.execute(
-        "UPDATE terminal SET digest=?, revision=revision+1 WHERE terminal_id=?",
-        (tx.secrets.index("terminal", bearer), terminal_id),
+        "UPDATE terminal SET digest=?, revision=revision+1, key_epoch=? WHERE terminal_id=?",
+        (tx.secrets.index("terminal", bearer), tx.secrets.generation, terminal_id),
     )
     terminal_cleanup(tx, actor, current, "terminal_key_changed")
     audit.record(

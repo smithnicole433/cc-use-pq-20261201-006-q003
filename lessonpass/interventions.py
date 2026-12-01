@@ -39,12 +39,12 @@ def hold(tx: Transaction, actor: StaffActor, *, site: str, member_id: str, reaso
 def desk_terminal(tx: Transaction, actor: StaffActor, *, site: str, terminal_id: str, roles: tuple) -> TerminalActor:
     actor.role(tx, site, *roles)
     terminal = tx.one(
-        "SELECT terminal_id, site, revision FROM terminal WHERE terminal_id=? AND site=? AND enabled=1",
+        "SELECT terminal_id, site, revision, key_epoch FROM terminal WHERE terminal_id=? AND site=? AND enabled=1",
         (terminal_id, site),
     )
     if terminal is None:
         raise missing("可用终端")
-    return TerminalActor(terminal["terminal_id"], terminal["site"], terminal["revision"])
+    return TerminalActor(terminal["terminal_id"], terminal["site"], terminal["revision"], terminal["key_epoch"])
 
 
 def active_receipt(tx: Transaction, terminal: TerminalActor) -> Row | None:

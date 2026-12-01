@@ -11,7 +11,8 @@ CREATE TABLE IF NOT EXISTS staff (
     enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
     epoch INTEGER NOT NULL DEFAULT 1 CHECK(epoch > 0),
     reset_required INTEGER NOT NULL DEFAULT 0 CHECK(reset_required IN (0, 1)),
-    owner INTEGER NOT NULL DEFAULT 0 CHECK(owner IN (0, 1))
+    owner INTEGER NOT NULL DEFAULT 0 CHECK(owner IN (0, 1)),
+    key_epoch INTEGER NOT NULL DEFAULT 1 CHECK(key_epoch >= 1)
 ) STRICT;
 
 CREATE UNIQUE INDEX IF NOT EXISTS single_owner ON staff(owner) WHERE owner = 1;
@@ -30,6 +31,7 @@ CREATE TABLE IF NOT EXISTS member (
     pin TEXT,
     epoch INTEGER NOT NULL DEFAULT 0 CHECK(epoch >= 0),
     held INTEGER NOT NULL DEFAULT 0 CHECK(held IN (0, 1) AND (held = 0 OR epoch > 0)),
+    key_epoch INTEGER NOT NULL DEFAULT 1 CHECK(key_epoch >= 1),
     CHECK((epoch = 0) = (pin IS NULL))
 ) STRICT;
 
@@ -47,7 +49,8 @@ CREATE TABLE IF NOT EXISTS terminal (
     label TEXT NOT NULL,
     digest TEXT UNIQUE NOT NULL,
     enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
-    revision INTEGER NOT NULL DEFAULT 1 CHECK(revision > 0)
+    revision INTEGER NOT NULL DEFAULT 1 CHECK(revision > 0),
+    key_epoch INTEGER NOT NULL DEFAULT 1 CHECK(key_epoch >= 1)
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS staff_session (
@@ -57,7 +60,8 @@ CREATE TABLE IF NOT EXISTS staff_session (
     started_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL,
     ended_at INTEGER,
-    end_reason TEXT
+    end_reason TEXT,
+    key_epoch INTEGER NOT NULL DEFAULT 1 CHECK(key_epoch >= 1)
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS staff_sessions_by_user ON staff_session(username) WHERE ended_at IS NULL;
@@ -76,6 +80,7 @@ CREATE TABLE IF NOT EXISTS member_session (
     expires_at INTEGER NOT NULL,
     ended_at INTEGER,
     end_reason TEXT,
+    key_epoch INTEGER NOT NULL DEFAULT 1 CHECK(key_epoch >= 1),
     FOREIGN KEY(member_id, site) REFERENCES registration(member_id, site)
 ) STRICT;
 
@@ -88,7 +93,8 @@ CREATE TABLE IF NOT EXISTS challenge (
     terminal_id TEXT NOT NULL REFERENCES terminal(terminal_id),
     terminal_revision INTEGER NOT NULL,
     expires_at INTEGER NOT NULL,
-    ended_at INTEGER
+    ended_at INTEGER,
+    key_epoch INTEGER NOT NULL DEFAULT 1 CHECK(key_epoch >= 1)
 ) STRICT;
 
 CREATE UNIQUE INDEX IF NOT EXISTS live_challenge ON challenge(terminal_id) WHERE ended_at IS NULL;
@@ -111,6 +117,7 @@ CREATE TABLE IF NOT EXISTS permit (
     created_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
+    key_epoch INTEGER NOT NULL DEFAULT 1 CHECK(key_epoch >= 1),
     CHECK((state = 'approved') = (pickup_digest IS NOT NULL)),
     CHECK(reviewed_by IS NULL OR requested_by <> reviewed_by),
     FOREIGN KEY(member_id, site) REFERENCES registration(member_id, site)
@@ -149,6 +156,22 @@ CREATE INDEX IF NOT EXISTS audit_subject_sequence ON audit(subject, sequence);
 CREATE TABLE IF NOT EXISTS service_settings (
     setting TEXT PRIMARY KEY,
     value TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS key_rotation (
+    rotation_id TEXT PRIMARY KEY,
+    state TEXT NOT NULL CHECK(state IN ('prepared', 'active', 'closed')),
+    generation INTEGER NOT NULL CHECK(generation >= 2),
+    window_seconds INTEGER,
+    prepared_at INTEGER NOT NULL,
+    activated_at INTEGER,
+    deadline INTEGER,
+    closed_at INTEGER,
+    wrapped_next TEXT,
+    wrapped_previous TEXT,
+    prepared_by TEXT NOT NULL,
+    activated_by TEXT,
+    closed_by TEXT
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS intake (

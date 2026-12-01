@@ -140,9 +140,11 @@ def create(
     tx.execute(
         "INSERT INTO permit(permit_id, member_id, site, terminal_id, terminal_revision, "
         "registration_revision, expected_epoch, kind, reason, requested_by, state, "
-        "created_at, expires_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'submitted', ?, ?, ?)",
+        "created_at, expires_at, updated_at, key_epoch) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'submitted', ?, ?, ?, ?)",
         (permit_id, member_id, site, terminal_id, terminal["revision"], registration["revision"],
-         registration["epoch"], kind, reason, actor.username, tx.now, tx.now + REQUEST_AGE, tx.now),
+         registration["epoch"], kind, reason, actor.username, tx.now, tx.now + REQUEST_AGE, tx.now,
+         tx.secrets.generation),
     )
     audit.record(
         tx, "permit_submitted", actor=actor.username, subject=member_id, site=site,
@@ -163,9 +165,9 @@ def approve(tx: Transaction, actor: StaffActor, *, site: str, permit_id: str) ->
     code = crypto.lookup_code()
     digest = tx.secrets.index("pickup", code)
     tx.execute(
-        "UPDATE permit SET state='approved', reviewed_by=?, pickup_digest=?, expires_at=?, updated_at=? "
-        "WHERE permit_id=?",
-        (actor.username, digest, tx.now + PICKUP_AGE, tx.now, permit_id),
+        "UPDATE permit SET state='approved', reviewed_by=?, pickup_digest=?, expires_at=?, updated_at=?, "
+        "key_epoch=? WHERE permit_id=?",
+        (actor.username, digest, tx.now + PICKUP_AGE, tx.now, tx.secrets.generation, permit_id),
     )
     audit.record(
         tx, "permit_approved", actor=actor.username, subject=permit["member_id"], site=site,
@@ -213,11 +215,19 @@ def queue(tx: Transaction, actor: StaffActor, *, site: str, after: str, limit: i
 
 
 def find_pickup(tx: Transaction, terminal: TerminalActor, code: str) -> Row | None:
-    digest = tx.secrets.index("pickup", code)
-    return tx.one(
-        "SELECT * FROM permit WHERE pickup_digest=? AND terminal_id=? AND site=? AND state='approved'",
-        (digest, terminal.terminal_id, terminal.site),
-    )
+    for key_epoch in (tx.secrets.generation, tx.secrets.generation - 1):
+        try:
+            digest = tx.secrets.index("pickup", code, key_epoch)
+        except KeyError:
+            continue
+        row = tx.one(
+            "SELECT * FROM permit WHERE pickup_digest=? AND key_epoch=? AND terminal_id=? AND site=? "
+            "AND state='approved'",
+            (digest, key_epoch, terminal.terminal_id, terminal.site),
+        )
+        if row is not None:
+            return row
+    return None
 
 
 def fail_pickup(tx: Transaction, terminal: TerminalActor, permit: Row | None) -> None:
@@ -251,11 +261,20 @@ def collect(tx: Transaction, terminal: TerminalActor, *, code: str, badge: str, 
     ):
         transition(tx, permit, "cancelled", actor=terminal.terminal_id, cause="eligibility_changed")
         raise unauthenticated()
-    if member["pin"] is not None and tx.secrets.match("pin", member["pin"], next_pin):
+    try:
+        same_pin = member["pin"] is not None and tx.secrets.match(
+            "pin", member["pin"], next_pin, member["key_epoch"]
+        )
+    except KeyError:
+        same_pin = False
+    if same_pin:
         raise conflict("pin_must_change", "补领时请设置与原口令不同的数字口令")
     next_epoch = member["epoch"] + 1
     secret = tx.secrets.protect("pin", next_pin)
-    tx.execute("UPDATE member SET pin=?, epoch=?, held=0 WHERE member_id=?", (secret, next_epoch, member["member_id"]))
+    tx.execute(
+        "UPDATE member SET pin=?, epoch=?, held=0, key_epoch=? WHERE member_id=?",
+        (secret, next_epoch, tx.secrets.generation, member["member_id"]),
+    )
     sessions.close_seats(tx, "credential_changed", member_id=member["member_id"])
     throttle.clear(tx, throttle.MEMBER_ACCOUNT, tx.secrets.index("member-account", badge))
     transition(tx, permit, "collected", actor=terminal.terminal_id, cause="credential_issued")

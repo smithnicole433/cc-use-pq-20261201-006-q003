@@ -39,17 +39,16 @@ class TerminalActor:
     terminal_id: str
     site: str
     revision: int
+    key_epoch: int
 
 
 def staff_actor(tx: Transaction, bearer: str | None) -> StaffActor:
     if bearer is None:
         raise unauthenticated()
-    digest = tx.secrets.index("staff-session", bearer)
-    row = tx.one(
-        "SELECT s.*, u.enabled, u.epoch AS current_epoch, u.owner "
-        "FROM staff_session AS s JOIN staff AS u USING(username) WHERE digest=?",
-        (digest,),
-    )
+    row = _find_staff_session(tx, bearer, tx.secrets.generation)
+    legacy_epoch = tx.secrets.generation - 1
+    if row is None and tx.secrets.legacy is not None:
+        row = _find_staff_session(tx, bearer, legacy_epoch)
     if row is None or row["ended_at"] is not None:
         raise unauthenticated()
     reason = None
@@ -58,24 +57,40 @@ def staff_actor(tx: Transaction, bearer: str | None) -> StaffActor:
     elif row["expires_at"] <= tx.now:
         reason = "expired"
     if reason:
-        close_staff(tx, row["username"], reason, digest=digest)
+        close_staff(tx, row["username"], reason, digest=row["digest"])
         raise unauthenticated()
-    return StaffActor(row["username"], digest, bool(row["owner"]))
+    return StaffActor(row["username"], row["digest"], bool(row["owner"]))
+
+
+def _find_staff_session(tx: Transaction, bearer: str, key_epoch: int) -> Row | None:
+    digest = tx.secrets.index("staff-session", bearer, key_epoch)
+    return tx.one(
+        "SELECT s.*, u.enabled, u.epoch AS current_epoch, u.owner, s.key_epoch AS session_key_epoch "
+        "FROM staff_session AS s JOIN staff AS u USING(username) "
+        "WHERE s.digest=? AND s.key_epoch=?",
+        (digest, key_epoch),
+    )
 
 
 def terminal_actor(tx: Transaction, bearer: str | None) -> TerminalActor:
     if bearer is None:
         raise unauthenticated()
-    digest = tx.secrets.index("terminal", bearer)
-    row = tx.one(
-        "SELECT terminal.terminal_id, terminal.site, terminal.revision "
-        "FROM terminal JOIN site ON site.code=terminal.site "
-        "WHERE digest=? AND terminal.enabled=1 AND site.enabled=1",
-        (digest,),
-    )
+    row = _find_terminal(tx, tx.secrets.index("terminal", bearer), tx.secrets.generation)
+    if row is None and tx.secrets.legacy is not None:
+        row = _find_terminal(tx, tx.secrets.index("terminal", bearer, tx.secrets.generation - 1),
+                             tx.secrets.generation - 1)
     if row is None:
         raise unauthenticated()
-    return TerminalActor(row["terminal_id"], row["site"], row["revision"])
+    return TerminalActor(row["terminal_id"], row["site"], row["revision"], row["key_epoch"])
+
+
+def _find_terminal(tx: Transaction, digest: str, key_epoch: int) -> Row | None:
+    return tx.one(
+        "SELECT terminal.terminal_id, terminal.site, terminal.revision, terminal.key_epoch "
+        "FROM terminal JOIN site ON site.code=terminal.site "
+        "WHERE digest=? AND terminal.key_epoch=? AND terminal.enabled=1 AND site.enabled=1",
+        (digest, key_epoch),
+    )
 
 
 def issue_staff(tx: Transaction, user: Row) -> dict:
@@ -83,8 +98,9 @@ def issue_staff(tx: Transaction, user: Row) -> dict:
     digest = tx.secrets.index("staff-session", bearer)
     expires = tx.now + STAFF_AGE
     tx.execute(
-        "INSERT INTO staff_session(digest, username, epoch, started_at, expires_at) VALUES (?, ?, ?, ?, ?)",
-        (digest, user["username"], user["epoch"], tx.now, expires),
+        "INSERT INTO staff_session(digest, username, epoch, started_at, expires_at, key_epoch) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (digest, user["username"], user["epoch"], tx.now, expires, tx.secrets.generation),
     )
     return {
         "staff_session": bearer,
@@ -192,10 +208,10 @@ def issue_member(tx: Transaction, terminal: TerminalActor, member: Row, registra
     expiry = tx.now + SEAT_AGE
     tx.execute(
         "INSERT INTO member_session(digest, receipt, member_id, terminal_id, site, epoch, "
-        "registration_revision, terminal_revision, started_at, last_seen, expires_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "registration_revision, terminal_revision, started_at, last_seen, expires_at, key_epoch) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (digest, crypto.random_id(), member["member_id"], terminal.terminal_id, terminal.site, member["epoch"],
-         registration["revision"], terminal.revision, tx.now, tx.now, expiry),
+         registration["revision"], terminal.revision, tx.now, tx.now, expiry, tx.secrets.generation),
     )
     close_challenges(tx, terminal_id=terminal.terminal_id)
     audit.record(
@@ -215,15 +231,19 @@ def issue_member(tx: Transaction, terminal: TerminalActor, member: Row, registra
 def validated_seat(tx: Transaction, terminal: TerminalActor, bearer: str | None) -> Row:
     if bearer is None:
         raise unauthenticated()
-    digest = tx.secrets.index("member-session", bearer)
-    row = tx.one(
-        "SELECT s.*, m.display_name, m.epoch AS current_epoch, m.held, r.enabled AS registered, "
-        "r.revision AS current_registration FROM member_session AS s "
-        "JOIN member AS m USING(member_id) "
-        "JOIN registration AS r ON r.member_id=s.member_id AND r.site=s.site "
-        "WHERE digest=? AND terminal_id=? AND s.site=? AND s.ended_at IS NULL",
-        (digest, terminal.terminal_id, terminal.site),
-    )
+    row = None
+    for key_epoch in _available_generations(tx):
+        digest = tx.secrets.index("member-session", bearer, key_epoch)
+        row = tx.one(
+            "SELECT s.*, m.display_name, m.epoch AS current_epoch, m.held, r.enabled AS registered, "
+            "r.revision AS current_registration FROM member_session AS s "
+            "JOIN member AS m USING(member_id) "
+            "JOIN registration AS r ON r.member_id=s.member_id AND r.site=s.site "
+            "WHERE s.digest=? AND s.key_epoch=? AND terminal_id=? AND s.site=? AND s.ended_at IS NULL",
+            (digest, key_epoch, terminal.terminal_id, terminal.site),
+        )
+        if row is not None:
+            break
     if row is None:
         raise unauthenticated()
     reason = time_limit(tx, row)
@@ -236,6 +256,13 @@ def validated_seat(tx: Transaction, terminal: TerminalActor, bearer: str | None)
         close_seats(tx, reason, terminal_id=terminal.terminal_id)
         raise unauthenticated()
     return row
+
+
+def _available_generations(tx: Transaction) -> tuple[int, ...]:
+    generations = (tx.secrets.generation,)
+    if tx.secrets.legacy is not None:
+        generations = (tx.secrets.generation, tx.secrets.generation - 1)
+    return generations
 
 
 def member_profile(tx: Transaction, terminal: TerminalActor, bearer: str | None) -> dict:
@@ -253,10 +280,15 @@ def member_profile(tx: Transaction, terminal: TerminalActor, bearer: str | None)
 def leave(tx: Transaction, terminal: TerminalActor, bearer: str | None) -> dict:
     if bearer is None:
         raise unauthenticated()
-    row = tx.one(
-        "SELECT ended_at FROM member_session WHERE digest=? AND terminal_id=?",
-        (tx.secrets.index("member-session", bearer), terminal.terminal_id),
-    )
+    row = None
+    for key_epoch in _available_generations(tx):
+        digest = tx.secrets.index("member-session", bearer, key_epoch)
+        row = tx.one(
+            "SELECT ended_at FROM member_session WHERE digest=? AND key_epoch=? AND terminal_id=?",
+            (digest, key_epoch, terminal.terminal_id),
+        )
+        if row is not None:
+            break
     if row is None:
         raise unauthenticated()
     closed = row["ended_at"] is None

@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable
 
-from . import audit, desk, directory, intake, interventions, protocol as p, sessions, signin, throttle
+from . import audit, desk, directory, intake, interventions, protocol as p, rotation, sessions, signin, throttle
 from .storage import Store, Transaction
 
 AUTH_STAFF = "staff"
@@ -236,6 +236,12 @@ OPERATIONS = {
     "maintenance/sweep": Operation(AUTH_STAFF, sweep, {
         "batch": p.OptionalField(p.number(1, 500), 100),
     }),
+    "rotation/prepare": Operation(AUTH_STAFF, rotation.prepare, {}, 201),
+    "rotation/activate": Operation(AUTH_STAFF, rotation.activate, {
+        "window_seconds": p.number(rotation.MIN_WINDOW, rotation.MAX_WINDOW),
+    }),
+    "rotation/status": Operation(AUTH_STAFF, rotation.status, {}),
+    "rotation/close": Operation(AUTH_STAFF, rotation.close, {}),
 }
 
 

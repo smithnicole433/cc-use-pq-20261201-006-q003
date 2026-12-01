@@ -19,6 +19,10 @@ class Secrets:
             raise ValueError("密钥必须正好为 32 字节")
         self._pepper = pepper
 
+    @property
+    def material(self) -> bytes:
+        return self._pepper
+
     @classmethod
     def read(cls, path: Path) -> Secrets:
         with path.open("rb") as source:
@@ -57,6 +61,62 @@ class Secrets:
 
 def bearer() -> str:
     return secrets.token_urlsafe(32)
+
+
+def wrap_key(wrapper: bytes, context: str, target: bytes) -> str:
+    """用已持有的服务密钥包裹另一份同长度密钥，数据库中只保存密文。"""
+    if len(wrapper) != PEPPER_BYTES or len(target) != PEPPER_BYTES:
+        raise ValueError("参与包裹的密钥必须正好为 32 字节")
+    mask = hmac.new(wrapper, b"key-wrap\0" + context.encode("utf-8"), hashlib.sha256).digest()
+    return bytes(a ^ b for a, b in zip(mask, target)).hex()
+
+
+def unwrap_key(wrapper: bytes, context: str, wrapped: str) -> bytes:
+    mask = hmac.new(wrapper, b"key-wrap\0" + context.encode("utf-8"), hashlib.sha256).digest()
+    raw = bytes.fromhex(wrapped)
+    if len(raw) != PEPPER_BYTES:
+        raise ValueError("被包裹的密钥长度无效")
+    return bytes(a ^ b for a, b in zip(mask, raw))
+
+
+class KeyRing:
+    """同时保存两代服务密钥：current 保护新凭据，legacy 仅用于核验旧凭据。"""
+
+    def __init__(self, current: Secrets, generation: int, legacy: Secrets | None = None):
+        if generation < 1:
+            raise ValueError("密钥代号必须从 1 开始")
+        if legacy is not None and generation < 2:
+            raise ValueError("第一代密钥没有历史密钥")
+        self._current = current
+        self._legacy = legacy
+        self.generation = generation
+
+    @property
+    def current(self) -> Secrets:
+        return self._current
+
+    @property
+    def legacy(self) -> Secrets | None:
+        return self._legacy
+
+    def select(self, generation: int | None = None) -> Secrets:
+        if generation is None or generation == self.generation:
+            return self._current
+        if self._legacy is not None and generation == self.generation - 1:
+            return self._legacy
+        raise KeyError(f"第 {generation} 代服务密钥已不可用")
+
+    def index(self, purpose: str, text: str, generation: int | None = None) -> str:
+        return self.select(generation).index(purpose, text)
+
+    def digest(self, purpose: str, salt: bytes, text: str, generation: int | None = None) -> bytes:
+        return self.select(generation).digest(purpose, salt, text)
+
+    def protect(self, purpose: str, text: str) -> str:
+        return self._current.protect(purpose, text)
+
+    def match(self, purpose: str, stored: str | None, text: str, generation: int | None = None) -> bool:
+        return self.select(generation).match(purpose, stored, text)
 
 
 def lookup_code() -> str:
